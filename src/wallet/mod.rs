@@ -10,7 +10,9 @@ use std::ops::Deref;
 use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use bdk_chain::keychain_txout::SyncRequestBuilderExt;
 use bdk_chain::spk_client::{FullScanRequest, SyncRequest};
 use bdk_wallet::descriptor::ExtendedDescriptor;
 #[allow(deprecated)]
@@ -63,6 +65,10 @@ pub(crate) enum OnchainSendAmount {
 pub(crate) mod persist;
 pub(crate) mod ser;
 
+/// How long a chain source may take to learn of a transaction we just sent. Until then, that it
+/// doesn't know the transaction doesn't mean that the transaction is gone.
+const RECENT_SEND_SECS: u64 = 60;
+
 pub(crate) struct Wallet {
 	// A BDK on-chain wallet.
 	inner: Mutex<PersistedWallet<KVStoreWalletPersister>>,
@@ -91,20 +97,47 @@ impl Wallet {
 	}
 
 	pub(crate) fn get_incremental_sync_request(&self) -> SyncRequest<(KeychainKind, u32)> {
-		self.inner.lock().unwrap().start_sync_with_revealed_spks().build()
+		self.incremental_sync_request_at(unix_time_secs())
+	}
+
+	/// Like [`bdk_wallet::Wallet::start_sync_with_revealed_spks`], except that the chain source isn't
+	/// expected to know our most recent sends, and hence won't report them as evicted.
+	fn incremental_sync_request_at(&self, now: u64) -> SyncRequest<(KeychainKind, u32)> {
+		let locked_wallet = self.inner.lock().unwrap();
+		let chain_tip = locked_wallet.latest_checkpoint();
+		let expected_spk_txids = locked_wallet
+			.tx_graph()
+			.list_expected_spk_txids(
+				locked_wallet.local_chain(),
+				chain_tip.block_id(),
+				locked_wallet.spk_index(),
+				..,
+			)
+			.filter(|(_, txid)| !is_recent_send(&locked_wallet, *txid, now));
+		SyncRequest::builder_at(now)
+			.chain_tip(chain_tip.clone())
+			.revealed_spks_from_indexer(locked_wallet.spk_index(), ..)
+			.expected_spk_txids(expected_spk_txids)
+			.build()
 	}
 
 	pub(crate) fn get_cached_txs(&self) -> Vec<Arc<Transaction>> {
 		self.inner.lock().unwrap().tx_graph().full_txs().map(|tx_node| tx_node.tx).collect()
 	}
 
-	pub(crate) fn get_unconfirmed_txids(&self) -> Vec<Txid> {
-		self.inner
-			.lock()
-			.unwrap()
+	/// The unconfirmed transactions that are evicted if they aren't in the mempool. Leaves out our
+	/// most recent sends, which may not have reached it yet.
+	pub(crate) fn get_evictable_txids(&self) -> Vec<Txid> {
+		self.evictable_txids_at(unix_time_secs())
+	}
+
+	fn evictable_txids_at(&self, now: u64) -> Vec<Txid> {
+		let locked_wallet = self.inner.lock().unwrap();
+		locked_wallet
 			.transactions()
 			.filter(|t| t.chain_position.is_unconfirmed())
 			.map(|t| t.tx_node.txid)
+			.filter(|txid| !is_recent_send(&locked_wallet, *txid, now))
 			.collect()
 	}
 
@@ -142,6 +175,15 @@ impl Wallet {
 	) -> Result<(), Error> {
 		let mut locked_wallet = self.inner.lock().unwrap();
 		locked_wallet.apply_unconfirmed_txs(unconfirmed_txs);
+		// The given time is that of the newest mempool entry, which may be older than a send of
+		// ours. BDK would then ignore the eviction.
+		let evicted_txids = evicted_txids
+			.into_iter()
+			.map(|(txid, evicted_at)| {
+				let node = locked_wallet.tx_graph().get_tx_node(txid);
+				(txid, evicted_at.max(node.and_then(|node| node.last_seen).unwrap_or(0)))
+			})
+			.collect::<Vec<_>>();
 		locked_wallet.apply_evicted_txs(evicted_txids);
 
 		let mut locked_persister = self.persister.lock().unwrap();
@@ -534,13 +576,29 @@ impl Wallet {
 				Error::PersistenceFailed
 			})?;
 
-			psbt.extract_tx().map_err(|e| {
+			let tx = psbt.extract_tx().map_err(|e| {
 				log_error!(self.logger, "Failed to extract transaction: {}", e);
 				e
-			})?
-		};
+			})?;
 
-		self.broadcaster.broadcast_transactions(&[&tx]);
+			// The wallet learns of the transaction here rather than from the next sync, so that
+			// nothing built before then spends the same inputs. Sending the same transaction again
+			// after it was evicted must count as newer than the eviction.
+			let last_evicted = locked_wallet.tx_graph().get_last_evicted(tx.compute_txid());
+			let seen_at = unix_time_secs().max(last_evicted.map_or(0, |t| t.saturating_add(1)));
+			locked_wallet.apply_unconfirmed_txs([(tx.clone(), seen_at)]);
+			// The send doesn't depend on this: until the wallet is persisted again, a restart only
+			// means that it learns of the transaction from the chain source.
+			if let Err(e) = locked_wallet.persist(&mut locked_persister) {
+				log_error!(self.logger, "Failed to persist wallet: {}", e);
+			}
+
+			// Queued while we hold the lock, so that a transaction spending our change can't be
+			// broadcast before this one.
+			self.broadcaster.broadcast_transactions(&[&tx]);
+
+			tx
+		};
 
 		let txid = tx.compute_txid();
 
@@ -799,6 +857,18 @@ impl Wallet {
 	}
 }
 
+fn unix_time_secs() -> u64 {
+	SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+/// Whether the transaction spends from the wallet and was last seen, or sent, only moments ago.
+fn is_recent_send(wallet: &bdk_wallet::Wallet, txid: Txid, now: u64) -> bool {
+	wallet.tx_graph().get_tx_node(txid).map_or(false, |node| {
+		node.last_seen.map_or(false, |last_seen| now.abs_diff(last_seen) < RECENT_SEND_SECS)
+			&& wallet.sent_and_received(&node.tx).0 > Amount::ZERO
+	})
+}
+
 impl Listen for Wallet {
 	fn filtered_block_connected(
 		&self, _header: &bitcoin::block::Header,
@@ -1033,5 +1103,161 @@ impl ChangeDestinationSource for WalletKeysManager {
 				.map(|addr| addr.script_pubkey())
 				.map_err(|_| ())
 		})
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use bdk_wallet::template::Bip84;
+	use bitcoin::bip32::Xpriv;
+	use bitcoin::{BlockHash, Network, OutPoint, TxIn};
+
+	use super::*;
+	use crate::io::test_utils::InMemoryStore;
+	use crate::io::{
+		PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE, PAYMENT_INFO_PERSISTENCE_SECONDARY_NAMESPACE,
+	};
+	use crate::types::DynStore;
+
+	const FUNDING_SATS: u64 = 500_000;
+	const SEND: OnchainSendAmount = OnchainSendAmount::ExactRetainingReserve {
+		amount_sats: 100_000,
+		cur_anchor_reserve_sats: 0,
+	};
+
+	fn load_or_create_wallet(store: &Arc<DynStore>) -> Wallet {
+		let logger = Arc::new(Logger::new_log_facade());
+		let config = Arc::new(Config { network: Network::Regtest, ..Default::default() });
+		let xprv = Xpriv::new_master(config.network, &[42; 64]).unwrap();
+		let descriptor = Bip84(xprv, KeychainKind::External);
+		let change_descriptor = Bip84(xprv, KeychainKind::Internal);
+
+		let mut persister = KVStoreWalletPersister::new(Arc::clone(store), Arc::clone(&logger));
+		let loaded = bdk_wallet::Wallet::load()
+			.descriptor(KeychainKind::External, Some(descriptor.clone()))
+			.descriptor(KeychainKind::Internal, Some(change_descriptor.clone()))
+			.extract_keys()
+			.load_wallet(&mut persister)
+			.unwrap();
+		let bdk_wallet = loaded.unwrap_or_else(|| {
+			bdk_wallet::Wallet::create(descriptor, change_descriptor)
+				.network(config.network)
+				.create_wallet(&mut persister)
+				.unwrap()
+		});
+
+		let payment_store = Arc::new(PaymentStore::new(
+			Vec::new(),
+			PAYMENT_INFO_PERSISTENCE_PRIMARY_NAMESPACE.to_string(),
+			PAYMENT_INFO_PERSISTENCE_SECONDARY_NAMESPACE.to_string(),
+			Arc::clone(store),
+			Arc::clone(&logger),
+		));
+		Wallet::new(
+			bdk_wallet,
+			persister,
+			Arc::new(Broadcaster::new(Arc::clone(&logger))),
+			Arc::new(OnchainFeeEstimator::new()),
+			payment_store,
+			config,
+			logger,
+		)
+	}
+
+	/// A wallet with a single confirmed output, so that every send has to spend from it.
+	fn funded_wallet(store: &Arc<DynStore>) -> Wallet {
+		let wallet = load_or_create_wallet(store);
+		let funding_tx = Transaction {
+			version: bitcoin::transaction::Version::TWO,
+			lock_time: LockTime::ZERO,
+			input: vec![TxIn {
+				previous_output: OutPoint::new(Txid::from_byte_array([7; 32]), 0),
+				..Default::default()
+			}],
+			output: vec![TxOut {
+				value: Amount::from_sat(FUNDING_SATS),
+				script_pubkey: wallet.get_new_address().unwrap().script_pubkey(),
+			}],
+		};
+		let block_id = bdk_chain::BlockId { height: 1, hash: BlockHash::from_byte_array([1; 32]) };
+		let anchor = bdk_chain::ConfirmationBlockTime { block_id, confirmation_time: 1 };
+		let checkpoint = wallet.inner.lock().unwrap().latest_checkpoint();
+		let mut update = Update { chain: Some(checkpoint.insert(block_id)), ..Default::default() };
+		update.tx_update.anchors.insert((anchor, funding_tx.compute_txid()));
+		update.tx_update.txs.push(Arc::new(funding_tx));
+		wallet.apply_update(update).unwrap();
+		wallet
+	}
+
+	fn send(wallet: &Wallet, amount: OnchainSendAmount) -> Transaction {
+		let address = Address::from_str("bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080")
+			.unwrap()
+			.assume_checked();
+		let txid = wallet.send_to_address(&address, amount, None).unwrap();
+		let locked_wallet = wallet.inner.lock().unwrap();
+		let tx = locked_wallet.get_tx(txid).expect("wallet must know its own send").tx_node.tx;
+		tx.as_ref().clone()
+	}
+
+	/// What the chain sources are asked about, as of `now`: bitcoind first, then the others.
+	fn evictable(wallet: &Wallet, now: u64) -> (Vec<Txid>, Vec<Txid>) {
+		let mut request = wallet.incremental_sync_request_at(now);
+		let mut expected: Vec<_> = request
+			.iter_spks_with_expected_txids()
+			.flat_map(|spk| spk.expected_txids)
+			.filter(|txid| {
+				let locked_wallet = wallet.inner.lock().unwrap();
+				let is_unconfirmed =
+					locked_wallet.get_tx(*txid).unwrap().chain_position.is_unconfirmed();
+				is_unconfirmed
+			})
+			.collect();
+		expected.sort();
+		expected.dedup();
+		(wallet.evictable_txids_at(now), expected)
+	}
+
+	#[test]
+	fn second_send_spends_change_of_first() {
+		let store: Arc<DynStore> = Arc::new(InMemoryStore::new());
+		let wallet = funded_wallet(&store);
+		let first = send(&wallet, SEND);
+		let second = send(&wallet, SEND);
+		assert_eq!(second.input.len(), 1);
+		assert_eq!(second.input[0].previous_output.txid, first.compute_txid());
+	}
+
+	#[test]
+	fn recent_send_is_not_evictable() {
+		let store: Arc<DynStore> = Arc::new(InMemoryStore::new());
+		let wallet = funded_wallet(&store);
+		let txid = send(&wallet, SEND).compute_txid();
+		let sent_at =
+			wallet.inner.lock().unwrap().tx_graph().get_tx_node(txid).unwrap().last_seen.unwrap();
+
+		// Also after a restart.
+		for wallet in [wallet, load_or_create_wallet(&store)] {
+			let last_recent = sent_at + RECENT_SEND_SECS - 1;
+			assert_eq!(evictable(&wallet, sent_at), (vec![], vec![]));
+			assert_eq!(evictable(&wallet, last_recent), (vec![], vec![]));
+			assert_eq!(evictable(&wallet, last_recent + 1), (vec![txid], vec![txid]));
+		}
+	}
+
+	#[test]
+	fn evicted_send_can_be_sent_again() {
+		let store: Arc<DynStore> = Arc::new(InMemoryStore::new());
+		let wallet = funded_wallet(&store);
+		let first = send(&wallet, OnchainSendAmount::AllDrainingReserve);
+		assert_eq!(wallet.inner.lock().unwrap().balance().total(), Amount::ZERO);
+
+		// The time of the newest mempool entry, from before our send.
+		wallet.apply_mempool_txs(Vec::new(), vec![(first.compute_txid(), 1)]).unwrap();
+		assert_eq!(wallet.inner.lock().unwrap().balance().total(), Amount::from_sat(FUNDING_SATS));
+
+		// The very same transaction, most likely within the same second.
+		let second = send(&wallet, OnchainSendAmount::AllDrainingReserve);
+		assert_eq!(second.compute_txid(), first.compute_txid());
+		assert_eq!(wallet.inner.lock().unwrap().balance().total(), Amount::ZERO);
 	}
 }
